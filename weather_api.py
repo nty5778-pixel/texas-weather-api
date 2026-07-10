@@ -107,79 +107,96 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
         raise ValueError("No Texas average rows found. Expected region 'Texas 4-city average'.")
 
     labels = [row_date(row)[5:] if len(row_date(row)) >= 10 else row_date(row) for row in selected]
+    cdd_values = [get_cdd(row) for row in selected]
+    normal_cdd = [get_normal_cdd(row) for row in selected]
     actual_cdd = [
-        get_cdd(row) if str(row.get("data_type", "")).lower() == "actual" else None
-        for row in selected
+        value if str(row.get("data_type", "")).lower() == "actual" else None
+        for row, value in zip(selected, cdd_values)
     ]
     forecast_cdd = [
-        get_cdd(row) if str(row.get("data_type", "")).lower() == "forecast" else None
-        for row in selected
+        value if str(row.get("data_type", "")).lower() == "forecast" else None
+        for row, value in zip(selected, cdd_values)
     ]
-    normal_cdd = [get_normal_cdd(row) for row in selected]
     departures = [
-        round1((get_cdd(row) or 0) - normal)
-        if get_cdd(row) is not None and (normal := get_normal_cdd(row)) is not None
+        round1(cdd - normal)
+        if cdd is not None and normal is not None
         else None
-        for row in selected
+        for cdd, normal in zip(cdd_values, normal_cdd)
     ]
 
     x = list(range(len(labels)))
-    fig, ax = plt.subplots(figsize=(16, 8), dpi=150)
+    fig, ax = plt.subplots(figsize=(17, 8.5), dpi=150)
     fig.patch.set_facecolor("white")
     ax.set_facecolor("white")
 
-    ax.axhspan(20, 23, color="#facc15", alpha=0.18, label="Caution 20-23 CDD")
-    ax.axhspan(23, max(30, max([v for v in actual_cdd + forecast_cdd + normal_cdd if v is not None] + [23]) + 2), color="#ef4444", alpha=0.12, label="Warning 23+ CDD")
+    all_cdd = [v for v in cdd_values + normal_cdd if v is not None]
+    y_max = max(30, max(all_cdd + [23]) + 3)
 
-    ax.bar(
-        x,
-        [v if v is not None else 0 for v in actual_cdd],
-        color="#2563eb",
-        alpha=0.78,
-        width=0.72,
-        label="Actual CDD",
-    )
-    ax.bar(
-        x,
-        [v if v is not None else 0 for v in forecast_cdd],
-        color="#f59e0b",
-        alpha=0.78,
-        width=0.72,
-        label="Forecast CDD",
-    )
+    ax.axhspan(20, 23, color="#facc15", alpha=0.16, label="Caution 20-23 CDD")
+    ax.axhspan(23, y_max, color="#ef4444", alpha=0.10, label="Warning 23+ CDD")
 
-    normal_points = [float("nan") if value is None else value for value in normal_cdd]
+    def nan_series(values: list[float | None]) -> list[float]:
+        return [float("nan") if value is None else value for value in values]
+
     ax.plot(
         x,
-        normal_points,
-        color="#111827",
-        linewidth=2.8,
+        nan_series(actual_cdd),
+        color="#2563eb",
+        linewidth=3.2,
         marker="o",
-        markersize=4.5,
+        markersize=5.2,
+        label="Actual CDD",
+        zorder=6,
+    )
+    ax.plot(
+        x,
+        nan_series(forecast_cdd),
+        color="#dc2626",
+        linewidth=3.2,
+        linestyle="--",
+        marker="o",
+        markersize=5.2,
+        label="Forecast CDD",
+        zorder=6,
+    )
+    ax.plot(
+        x,
+        nan_series(normal_cdd),
+        color="#4b5563",
+        linewidth=2.4,
+        linestyle=":",
+        marker="o",
+        markersize=4.2,
         label="Normal CDD",
         zorder=5,
     )
 
-    for index, value in enumerate(actual_cdd):
-        if value is not None:
-            ax.text(index, value + 0.35, f"{value:.1f}", ha="center", va="bottom", fontsize=8, color="#1e3a8a")
+    for index, value in enumerate(cdd_values):
+        if value is None:
+            continue
+        color = "#2563eb" if actual_cdd[index] is not None else "#dc2626"
+        ax.text(
+            index,
+            value + 0.42,
+            f"{value:.1f}",
+            ha="center",
+            va="bottom",
+            fontsize=8,
+            color=color,
+            fontweight="bold",
+        )
 
-    for index, value in enumerate(forecast_cdd):
-        if value is not None:
-            ax.text(index, value + 0.35, f"{value:.1f}", ha="center", va="bottom", fontsize=8, color="#92400e")
-
-    for index, value in enumerate(departures):
-        cdd_value = get_cdd(selected[index])
-        if value is not None and cdd_value is not None:
+    for index, departure in enumerate(departures):
+        cdd_value = cdd_values[index]
+        if departure is not None and cdd_value is not None:
             ax.text(
                 index,
                 cdd_value + 1.35,
-                f"{value:+.1f}",
+                f"{departure:+.1f}",
                 ha="center",
                 va="bottom",
                 fontsize=8,
-                color="#dc2626" if value >= 0 else "#2563eb",
-                fontweight="bold",
+                color="#b91c1c" if departure >= 0 else "#1d4ed8",
             )
 
     run_date = datetime.now().strftime("%Y-%m-%d")
@@ -192,6 +209,7 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
         pad=20,
     )
     ax.set_ylabel("CDD, base 65F", fontsize=11)
+    ax.set_ylim(0, y_max)
     ax.set_xticks(x)
     ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=9)
     ax.tick_params(axis="y", labelsize=9)
