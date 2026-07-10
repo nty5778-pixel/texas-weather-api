@@ -5,12 +5,14 @@ import smtplib
 import subprocess
 import tempfile
 import textwrap
+import time
 from collections import defaultdict
 from datetime import datetime, date, timedelta
 from email.message import EmailMessage
 from email.utils import make_msgid
 from pathlib import Path
 from urllib.parse import urlencode
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import matplotlib.pyplot as plt
@@ -52,8 +54,39 @@ EMAIL_RECIPIENT = "leo.noh@skens.com"
 def request_json(base_url, params):
     url = f"{base_url}?{urlencode(params)}"
     request = Request(url, headers={"User-Agent": "open-meteo-july-2026-update/1.0"})
-    with urlopen(request, timeout=120) as response:
-        return json.loads(response.read().decode("utf-8"))
+    delays = [10, 20, 40, 80, 120]
+
+    for attempt in range(len(delays) + 1):
+        try:
+            with urlopen(request, timeout=120) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            retryable = exc.code == 429 or 500 <= exc.code <= 599
+            if not retryable or attempt == len(delays):
+                raise
+
+            retry_after = exc.headers.get("Retry-After")
+            try:
+                wait_seconds = int(retry_after) if retry_after else delays[attempt]
+            except ValueError:
+                wait_seconds = delays[attempt]
+
+            print(
+                f"Open-Meteo returned HTTP {exc.code}; retrying in {wait_seconds} seconds "
+                f"({attempt + 1}/{len(delays)})..."
+            )
+            time.sleep(wait_seconds)
+        except URLError:
+            if attempt == len(delays):
+                raise
+            wait_seconds = delays[attempt]
+            print(
+                f"Open-Meteo request failed; retrying in {wait_seconds} seconds "
+                f"({attempt + 1}/{len(delays)})..."
+            )
+            time.sleep(wait_seconds)
+
+    raise RuntimeError("Open-Meteo request failed after retries.")
 
 
 def location_params():
