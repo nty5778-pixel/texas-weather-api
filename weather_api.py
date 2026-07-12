@@ -31,6 +31,13 @@ def round1(value: Any) -> float | None:
     return round(number, 1)
 
 
+def round2(value: Any) -> float | None:
+    number = to_float(value)
+    if number is None:
+        return None
+    return round(number, 2)
+
+
 def cdd_from_mean(value: Any) -> float | None:
     number = to_float(value)
     if number is None:
@@ -75,6 +82,22 @@ def get_normal_cdd(row: dict[str, Any]) -> float | None:
     return cdd_from_mean(row.get("normal_temp_mean_f"))
 
 
+def get_precipitation(row: dict[str, Any]) -> float | None:
+    for key in ("precipitation_in", "precip_in", "precipitation"):
+        direct = to_float(row.get(key))
+        if direct is not None:
+            return round(direct, 2)
+    return None
+
+
+def get_normal_precipitation(row: dict[str, Any]) -> float | None:
+    for key in ("normal_precipitation_in", "normal_precip_in", "normal_precipitation"):
+        direct = to_float(row.get(key))
+        if direct is not None:
+            return round(direct, 2)
+    return None
+
+
 def selected_average_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     average_names = {
         "texas 4-city average",
@@ -117,6 +140,16 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
         value if str(row.get("data_type", "")).lower() == "forecast" else None
         for row, value in zip(selected, cdd_values)
     ]
+    precipitation = [get_precipitation(row) for row in selected]
+    normal_precipitation = [get_normal_precipitation(row) for row in selected]
+    actual_precipitation = [
+        value if str(row.get("data_type", "")).lower() == "actual" else None
+        for row, value in zip(selected, precipitation)
+    ]
+    forecast_precipitation = [
+        value if str(row.get("data_type", "")).lower() == "forecast" else None
+        for row, value in zip(selected, precipitation)
+    ]
     departures = [
         round1(cdd - normal)
         if cdd is not None and normal is not None
@@ -125,20 +158,28 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
     ]
 
     x = list(range(len(labels)))
-    fig, ax = plt.subplots(figsize=(17, 8.5), dpi=150)
+    fig, (cdd_ax, precip_ax) = plt.subplots(
+        2,
+        1,
+        figsize=(17, 10.8),
+        dpi=150,
+        gridspec_kw={"height_ratios": [2.2, 1.0]},
+        sharex=True,
+    )
     fig.patch.set_facecolor("white")
-    ax.set_facecolor("white")
+    cdd_ax.set_facecolor("white")
+    precip_ax.set_facecolor("white")
 
     all_cdd = [v for v in cdd_values + normal_cdd if v is not None]
     y_max = max(30, max(all_cdd + [23]) + 3)
 
-    ax.axhspan(20, 23, color="#facc15", alpha=0.16, label="Caution 20-23 CDD")
-    ax.axhspan(23, y_max, color="#ef4444", alpha=0.10, label="Warning 23+ CDD")
+    cdd_ax.axhspan(20, 23, color="#facc15", alpha=0.16, label="Caution 20-23 CDD")
+    cdd_ax.axhspan(23, y_max, color="#ef4444", alpha=0.10, label="Warning 23+ CDD")
 
     def nan_series(values: list[float | None]) -> list[float]:
         return [float("nan") if value is None else value for value in values]
 
-    ax.plot(
+    cdd_ax.plot(
         x,
         nan_series(actual_cdd),
         color="#2563eb",
@@ -148,7 +189,7 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
         label="Actual CDD",
         zorder=6,
     )
-    ax.plot(
+    cdd_ax.plot(
         x,
         nan_series(forecast_cdd),
         color="#dc2626",
@@ -159,7 +200,7 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
         label="Forecast CDD",
         zorder=6,
     )
-    ax.plot(
+    cdd_ax.plot(
         x,
         nan_series(normal_cdd),
         color="#4b5563",
@@ -175,7 +216,7 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
         if value is None:
             continue
         color = "#2563eb" if actual_cdd[index] is not None else "#dc2626"
-        ax.text(
+        cdd_ax.text(
             index,
             value + 0.42,
             f"{value:.1f}",
@@ -189,7 +230,7 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
     for index, departure in enumerate(departures):
         cdd_value = cdd_values[index]
         if departure is not None and cdd_value is not None:
-            ax.text(
+            cdd_ax.text(
                 index,
                 cdd_value + 1.35,
                 f"{departure:+.1f}",
@@ -202,36 +243,92 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
     run_date = datetime.now().strftime("%Y-%m-%d")
     first_date = row_date(selected[0])
     last_date = row_date(selected[-1])
-    ax.set_title(
+    cdd_ax.set_title(
         f"Texas 4-City Average CDD vs Normal ({first_date} to {last_date})\nGenerated {run_date}",
         fontsize=17,
         fontweight="bold",
         pad=20,
     )
-    ax.set_ylabel("CDD, base 65F", fontsize=11)
-    ax.set_ylim(0, y_max)
-    ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=9)
-    ax.tick_params(axis="y", labelsize=9)
-    ax.grid(axis="y", linestyle="--", alpha=0.28)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
+    cdd_ax.set_ylabel("CDD, base 65F", fontsize=11)
+    cdd_ax.set_ylim(0, y_max)
+    cdd_ax.tick_params(axis="y", labelsize=9)
+    cdd_ax.grid(axis="y", linestyle="--", alpha=0.28)
+    cdd_ax.spines["top"].set_visible(False)
+    cdd_ax.spines["right"].set_visible(False)
 
-    handles, names = ax.get_legend_handles_labels()
+    precip_width = 0.72
+    precip_ax.bar(
+        x,
+        [0 if value is None else value for value in actual_precipitation],
+        width=precip_width,
+        color="#0f766e",
+        alpha=0.78,
+        label="Actual Precip",
+    )
+    precip_ax.bar(
+        x,
+        [0 if value is None else value for value in forecast_precipitation],
+        width=precip_width,
+        color="#38bdf8",
+        alpha=0.78,
+        label="Forecast Precip",
+    )
+    precip_ax.plot(
+        x,
+        nan_series(normal_precipitation),
+        color="#64748b",
+        linewidth=2.0,
+        linestyle=":",
+        marker="o",
+        markersize=3.8,
+        label="Normal Precip",
+        zorder=5,
+    )
+
+    for index, value in enumerate(precipitation):
+        if value is not None and value >= 0.01:
+            color = "#0f766e" if actual_precipitation[index] is not None else "#0369a1"
+            precip_ax.text(
+                index,
+                value + 0.015,
+                f"{value:.2f}",
+                ha="center",
+                va="bottom",
+                fontsize=7.5,
+                color=color,
+            )
+
+    precip_values = [v for v in precipitation + normal_precipitation if v is not None]
+    precip_y_max = max(0.25, max(precip_values + [0.1]) * 1.35)
+    precip_ax.set_ylabel("Precip, inch", fontsize=11)
+    precip_ax.set_ylim(0, precip_y_max)
+    precip_ax.set_xticks(x)
+    precip_ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=9)
+    precip_ax.tick_params(axis="y", labelsize=9)
+    precip_ax.grid(axis="y", linestyle="--", alpha=0.28)
+    precip_ax.spines["top"].set_visible(False)
+    precip_ax.spines["right"].set_visible(False)
+
+    handles = []
+    names = []
+    for axis in (cdd_ax, precip_ax):
+        axis_handles, axis_names = axis.get_legend_handles_labels()
+        handles.extend(axis_handles)
+        names.extend(axis_names)
     unique = dict(zip(names, handles))
-    ax.legend(
+    fig.legend(
         unique.values(),
         unique.keys(),
         loc="upper center",
-        bbox_to_anchor=(0.5, -0.16),
-        ncol=5,
+        bbox_to_anchor=(0.5, 0.055),
+        ncol=8,
         frameon=False,
-        fontsize=9,
+        fontsize=8.5,
     )
 
     note = "CDD level: Caution = 20 to 23, Warning = 23+"
-    fig.text(0.5, 0.02, note, ha="center", fontsize=9, color="#4b5563")
-    fig.subplots_adjust(left=0.07, right=0.98, top=0.86, bottom=0.26)
+    fig.text(0.5, 0.018, note, ha="center", fontsize=9, color="#4b5563")
+    fig.subplots_adjust(left=0.07, right=0.98, top=0.86, bottom=0.17, hspace=0.12)
 
     buffer = BytesIO()
     fig.savefig(buffer, format="png", bbox_inches="tight", facecolor="white")
