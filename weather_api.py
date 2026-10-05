@@ -45,6 +45,13 @@ def cdd_from_mean(value: Any) -> float | None:
     return round(max(number - 65, 0), 1)
 
 
+def hdd_from_mean(value: Any) -> float | None:
+    number = to_float(value)
+    if number is None:
+        return None
+    return round(max(65 - number, 0), 1)
+
+
 def normalize_rows(payload: Any) -> list[dict[str, Any]]:
     if isinstance(payload, list):
         return [row for row in payload if isinstance(row, dict)]
@@ -80,6 +87,26 @@ def get_normal_cdd(row: dict[str, Any]) -> float | None:
     if direct is not None:
         return round(direct, 1)
     return cdd_from_mean(row.get("normal_temp_mean_f"))
+
+
+def get_hdd(row: dict[str, Any]) -> float | None:
+    direct = to_float(row.get("hdd"))
+    if direct is not None:
+        return round(direct, 1)
+    return hdd_from_mean(row.get("temp_mean_f"))
+
+
+def get_normal_hdd(row: dict[str, Any]) -> float | None:
+    direct = to_float(row.get("normal_hdd"))
+    if direct is not None:
+        return round(direct, 1)
+    return hdd_from_mean(row.get("normal_temp_mean_f"))
+
+
+METRICS = {
+    "cdd": {"label": "CDD", "get": get_cdd, "get_normal": get_normal_cdd, "bands": True},
+    "hdd": {"label": "HDD", "get": get_hdd, "get_normal": get_normal_hdd, "bands": False},
+}
 
 
 def get_precipitation(row: dict[str, Any]) -> float | None:
@@ -124,14 +151,16 @@ def selected_average_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(fallback, key=row_date)
 
 
-def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
+def build_chart_png(rows: list[dict[str, Any]], metric: str = "cdd") -> bytes:
+    spec = METRICS[metric]
+    name = spec["label"]
     selected = selected_average_rows(rows)
     if not selected:
         raise ValueError("No Texas average rows found. Expected region 'Texas 4-city average'.")
 
     labels = [row_date(row)[5:] if len(row_date(row)) >= 10 else row_date(row) for row in selected]
-    cdd_values = [get_cdd(row) for row in selected]
-    normal_cdd = [get_normal_cdd(row) for row in selected]
+    cdd_values = [spec["get"](row) for row in selected]
+    normal_cdd = [spec["get_normal"](row) for row in selected]
     actual_cdd = [
         value if str(row.get("data_type", "")).lower() == "actual" else None
         for row, value in zip(selected, cdd_values)
@@ -171,10 +200,12 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
     precip_ax.set_facecolor("white")
 
     all_cdd = [v for v in cdd_values + normal_cdd if v is not None]
-    y_max = max(30, max(all_cdd + [23]) + 3)
-
-    cdd_ax.axhspan(20, 23, color="#facc15", alpha=0.16, label="Caution 20-23 CDD")
-    cdd_ax.axhspan(23, y_max, color="#ef4444", alpha=0.10, label="Warning 23+ CDD")
+    if spec["bands"]:
+        y_max = max(30, max(all_cdd + [23]) + 3)
+        cdd_ax.axhspan(20, 23, color="#facc15", alpha=0.16, label="Caution 20-23 CDD")
+        cdd_ax.axhspan(23, y_max, color="#ef4444", alpha=0.10, label="Warning 23+ CDD")
+    else:
+        y_max = max(10, max(all_cdd + [0]) + 4)
 
     def nan_series(values: list[float | None]) -> list[float]:
         return [float("nan") if value is None else value for value in values]
@@ -186,7 +217,7 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
         linewidth=3.2,
         marker="o",
         markersize=5.2,
-        label="Actual CDD",
+        label=f"Actual {name}",
         zorder=6,
     )
     cdd_ax.plot(
@@ -197,7 +228,7 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
         linestyle="--",
         marker="o",
         markersize=5.2,
-        label="Forecast CDD",
+        label=f"Forecast {name}",
         zorder=6,
     )
     cdd_ax.plot(
@@ -208,7 +239,7 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
         linestyle=":",
         marker="o",
         markersize=4.2,
-        label="Normal CDD",
+        label=f"Normal {name}",
         zorder=5,
     )
 
@@ -244,12 +275,12 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
     first_date = row_date(selected[0])
     last_date = row_date(selected[-1])
     cdd_ax.set_title(
-        f"Texas 4-City Average CDD vs Normal ({first_date} to {last_date})\nGenerated {run_date}",
+        f"Texas 4-City Average {name} vs Normal ({first_date} to {last_date})\nGenerated {run_date}",
         fontsize=17,
         fontweight="bold",
         pad=20,
     )
-    cdd_ax.set_ylabel("CDD, base 65F", fontsize=11)
+    cdd_ax.set_ylabel(f"{name}, base 65F", fontsize=11)
     cdd_ax.set_ylim(0, y_max)
     cdd_ax.tick_params(axis="y", labelsize=9)
     cdd_ax.grid(axis="y", linestyle="--", alpha=0.28)
@@ -326,7 +357,7 @@ def build_chart_png(rows: list[dict[str, Any]]) -> bytes:
         fontsize=8.5,
     )
 
-    note = "CDD level: Caution = 20 to 23, Warning = 23+"
+    note = "CDD level: Caution = 20 to 23, Warning = 23+" if spec["bands"] else "HDD = max(0, 65F - daily mean temp)"
     fig.text(0.5, 0.018, note, ha="center", fontsize=9, color="#4b5563")
     fig.subplots_adjust(left=0.07, right=0.98, top=0.86, bottom=0.17, hspace=0.12)
 
@@ -345,12 +376,11 @@ def health_check():
     }
 
 
-@app.post("/create-cdd-chart")
-async def create_cdd_chart(request: Request):
+async def chart_response(request: Request, metric: str):
     try:
         payload = await request.json()
         rows = normalize_rows(payload)
-        chart_png = build_chart_png(rows)
+        chart_png = build_chart_png(rows, metric)
     except Exception as exc:
         return JSONResponse(
             status_code=400,
@@ -360,9 +390,19 @@ async def create_cdd_chart(request: Request):
             },
         )
 
-    filename = f"texas_cdd_chart_{datetime.now().strftime('%Y%m%d')}.png"
+    filename = f"texas_{metric}_chart_{datetime.now().strftime('%Y%m%d')}.png"
     return Response(
         content=chart_png,
         media_type="image/png",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.post("/create-cdd-chart")
+async def create_cdd_chart(request: Request):
+    return await chart_response(request, "cdd")
+
+
+@app.post("/create-hdd-chart")
+async def create_hdd_chart(request: Request):
+    return await chart_response(request, "hdd")
