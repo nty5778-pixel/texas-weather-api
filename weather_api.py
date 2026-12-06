@@ -1,6 +1,7 @@
 from datetime import datetime
 from io import BytesIO
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import matplotlib
 
@@ -368,6 +369,271 @@ def build_chart_png(rows: list[dict[str, Any]], metric: str = "cdd") -> bytes:
     return buffer.getvalue()
 
 
+# ---------------------------------------------------------------------------
+# Seasonal weather chart (/create-weather-chart)
+#   KPI strip + degree days (HDD or CDD, auto by season) + mean-temp departure
+#   + daily temperature range with freeze / heat reference lines.
+# ---------------------------------------------------------------------------
+
+CT = ZoneInfo("America/Chicago")
+
+INK = "#191919"
+INK_2 = "#666666"
+GRID = "#e5e5e5"
+WEEKEND = "#f4f4f4"
+ACTUAL = "#2370cd"      # blue 500
+FORECAST = "#9dc8f7"    # blue 200 (same hue, lighter = forecast)
+NORMAL = "#3d3d3d"
+WARM = "#ec4647"        # diverging red pole
+COLD = "#257de0"        # diverging blue pole
+RANGE = "#b6d5f8"
+CRITICAL = "#dc3c3d"
+SERIOUS = "#f18a59"
+
+
+def get_low(row: dict[str, Any]) -> float | None:
+    for key in ("temp_min_f", "temp_low_f", "min_temp_f"):
+        value = to_float(row.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def pick_metric(selected: list[dict[str, Any]]) -> str:
+    hdd = sum(get_normal_hdd(row) or 0 for row in selected)
+    cdd = sum(get_normal_cdd(row) or 0 for row in selected)
+    return "hdd" if hdd >= cdd else "cdd"
+
+
+def build_weather_png(rows: list[dict[str, Any]], metric: str = "auto") -> bytes:
+    selected = selected_average_rows(rows)
+    if not selected:
+        raise ValueError("No Texas average rows found. Expected region 'Texas 4-city average'.")
+    if metric not in METRICS:
+        metric = pick_metric(selected)
+    spec = METRICS[metric]
+    name = spec["label"]
+    is_heat = metric == "cdd"
+
+    n = len(selected)
+    x = list(range(n))
+    dates = [datetime.strptime(row_date(r)[:10], "%Y-%m-%d") for r in selected]
+    is_actual = [str(r.get("data_type", "")).lower() == "actual" for r in selected]
+    dd = [spec["get"](r) for r in selected]
+    dd_normal = [spec["get_normal"](r) for r in selected]
+    mean = [to_float(r.get("temp_mean_f")) for r in selected]
+    mean_normal = [to_float(r.get("normal_temp_mean_f")) for r in selected]
+    highs = [to_float(r.get("temp_max_f")) for r in selected]
+    lows = [get_low(r) for r in selected]
+    has_lows = any(v is not None for v in lows)
+    departure = [
+        (m - nm) if m is not None and nm is not None else None
+        for m, nm in zip(mean, mean_normal)
+    ]
+    first_fc = next((i for i, a in enumerate(is_actual) if not a), n)
+
+    # ---- KPI numbers -------------------------------------------------------
+    def window_sum(idx: list[int]) -> tuple[float, float]:
+        a = sum(dd[i] or 0 for i in idx)
+        b = sum(dd_normal[i] or 0 for i in idx)
+        return a, b
+
+    fc_idx = [i for i in range(first_fc, n)]
+    kpis = []
+    for label, idx in (
+        ("Next 7 days", fc_idx[:7]),
+        (f"Next {len(fc_idx)} days", fc_idx),
+        ("Month-to-date", [i for i in range(first_fc) if dates[i].month == dates[first_fc - 1].month]),
+    ):
+        if not idx:
+            continue
+        a, b = window_sum(idx)
+        kpis.append((f"{label} {name}", f"{a:.0f}", a - b, b))
+
+    if fc_idx:
+        if is_heat:
+            src = [(highs[i], i) for i in fc_idx if highs[i] is not None]
+            val, i = max(src) if src else (None, None)
+            extreme = ("Hottest day ahead", f"{val:.0f}°F", dates[i].strftime("%a %m/%d") + " high") if val is not None else None
+        else:
+            series = lows if has_lows else mean
+            src = [(series[i], i) for i in fc_idx if series[i] is not None]
+            val, i = min(src) if src else (None, None)
+            word = "low" if has_lows else "mean"
+            extreme = ("Coldest day ahead", f"{val:.0f}°F", dates[i].strftime("%a %m/%d") + f" {word}") if val is not None else None
+    else:
+        extreme = None
+
+    # ---- figure ------------------------------------------------------------
+    plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 10})
+    fig = plt.figure(figsize=(9.2, 9.6), dpi=220, facecolor="white")
+    # rows: KPI, spacer (legend), degree days, departure, spacer (legend), temperature
+    grid = fig.add_gridspec(
+        6, 1, height_ratios=[0.62, 0.2, 2.1, 1.05, 0.2, 1.45], hspace=0.1,
+        left=0.085, right=0.975, top=0.905, bottom=0.10,
+    )
+    kpi_ax = fig.add_subplot(grid[0])
+    dd_ax = fig.add_subplot(grid[2])
+    dep_ax = fig.add_subplot(grid[3], sharex=dd_ax)
+    t_ax = fig.add_subplot(grid[5], sharex=dd_ax)
+
+    now_ct = datetime.now(CT)
+    season = "Cooling season" if is_heat else "Heating season"
+    fig.text(0.085, 0.958, f"Texas Weather — {name} vs Normal", fontsize=15, fontweight="bold", color=INK)
+    fig.text(
+        0.085, 0.932,
+        f"{season} · 4-city average · actual {dates[0]:%m/%d}–{dates[first_fc - 1]:%m/%d}"
+        + (f" · forecast {dates[first_fc]:%m/%d}–{dates[-1]:%m/%d}" if first_fc < n else "")
+        if first_fc > 0 else
+        f"{season} · 4-city average · forecast {dates[0]:%m/%d}–{dates[-1]:%m/%d}",
+        fontsize=9.5, color=INK_2,
+    )
+    fig.text(0.975, 0.958, f"Run {now_ct:%Y-%m-%d %H:%M} CT", fontsize=9, color=INK_2, ha="right")
+
+    # KPI strip
+    kpi_ax.axis("off")
+    tiles = kpis + ([extreme] if extreme else [])
+    width = 1 / max(len(tiles), 1)
+    for k, tile in enumerate(tiles):
+        x0 = k * width
+        kpi_ax.add_patch(plt.Rectangle((x0 + 0.004, 0.02), width - 0.012, 0.96, transform=kpi_ax.transAxes,
+                                       facecolor="#f7f7f7", edgecolor="none"))
+        kpi_ax.text(x0 + 0.02, 0.78, tile[0], transform=kpi_ax.transAxes, fontsize=8.6, color=INK_2, va="center")
+        kpi_ax.text(x0 + 0.02, 0.42, tile[1], transform=kpi_ax.transAxes, fontsize=16, fontweight="bold", color=INK, va="center")
+        if len(tile) == 4:
+            _, _, diff, normal = tile
+            pct = f" ({diff / normal * 100:+.0f}%)" if normal >= 5 else ""
+            colder = (diff > 0) != is_heat  # more HDD = colder; more CDD = hotter
+            arrow = "▲" if diff > 0.5 else ("▼" if diff < -0.5 else "■")
+            color = INK_2 if abs(diff) <= 0.5 else (COLD if colder else WARM)
+            kpi_ax.text(x0 + 0.02, 0.13, f"{arrow} {diff:+.0f}{pct} vs normal {normal:.0f}",
+                        transform=kpi_ax.transAxes, fontsize=8.4, color=color, va="center")
+        else:
+            kpi_ax.text(x0 + 0.02, 0.13, tile[2], transform=kpi_ax.transAxes, fontsize=8.4, color=INK_2, va="center")
+
+    # shared decorations
+    for ax in (dd_ax, dep_ax, t_ax):
+        ax.set_facecolor("white")
+        for i, d in enumerate(dates):
+            if d.weekday() >= 5:
+                ax.axvspan(i - 0.5, i + 0.5, color=WEEKEND, zorder=0, lw=0)
+        if 0 < first_fc < n:
+            ax.axvline(first_fc - 0.5, color="#9a9a9a", lw=1.1, ls=(0, (4, 3)), zorder=1)
+        ax.grid(axis="y", color=GRID, lw=0.8, zorder=0)
+        ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.spines["left"].set_color("#bdbdbd")
+        ax.spines["bottom"].set_color("#bdbdbd")
+        ax.tick_params(colors=INK_2, labelsize=8.6, length=0)
+        ax.set_xlim(-0.6, n - 0.4)
+
+    # Panel 1: degree days
+    dd_vals = [v or 0 for v in dd]
+    dd_ax.bar([i for i in x if is_actual[i]], [dd_vals[i] for i in x if is_actual[i]],
+              width=0.7, color=ACTUAL, label=f"Actual {name}", zorder=3)
+    dd_ax.bar([i for i in x if not is_actual[i]], [dd_vals[i] for i in x if not is_actual[i]],
+              width=0.7, color=FORECAST, hatch="////", edgecolor="white", linewidth=0,
+              label=f"Forecast {name}", zorder=3)
+    dd_ax.step(x, [v if v is not None else float("nan") for v in dd_normal], where="mid",
+               color=NORMAL, lw=1.8, label=f"Normal {name} (1991–2020)", zorder=4)
+    top = max(dd_vals + [v or 0 for v in dd_normal] + [5])
+    dd_ax.set_ylim(0, top * 1.22)
+    dd_ax.set_ylabel(f"{name} (base 65°F)", fontsize=9, color=INK_2)
+    # selective labels: last actual and peak forecast
+    label_idx = set()
+    if first_fc > 0:
+        label_idx.add(first_fc - 1)
+    if first_fc < n:
+        label_idx.add(max(range(first_fc, n), key=lambda i: dd_vals[i]))
+    for i in label_idx:
+        if dd_vals[i] > 0:
+            dd_ax.text(i, dd_vals[i] + top * 0.025, f"{dd_vals[i]:.0f}", ha="center", va="bottom",
+                       fontsize=8.6, color=INK, fontweight="bold", zorder=5)
+    # zero-degree-day days: small gray mark so they don't read as missing data
+    for i in x:
+        if dd[i] is not None and dd_vals[i] < 0.5:
+            dd_ax.text(i, top * 0.015, "0", ha="center", va="bottom", fontsize=7.4, color="#9a9a9a", zorder=5)
+    if 0 < first_fc < n:
+        dd_ax.text(first_fc - 0.35, top * 1.17, "Forecast →", fontsize=8.4, color=INK_2, va="top")
+    dd_ax.legend(loc="lower left", ncol=3, frameon=False, fontsize=8.4, handlelength=1.6,
+                 bbox_to_anchor=(0, 1.01), borderaxespad=0)
+    plt.setp(dd_ax.get_xticklabels(), visible=False)
+
+    # Panel 2: mean temperature departure (diverging)
+    dep_vals = [v if v is not None else 0 for v in departure]
+    colors = [WARM if v > 0 else COLD for v in dep_vals]
+    for i in x:
+        dep_ax.bar(i, dep_vals[i], width=0.7, color=colors[i], alpha=1.0 if is_actual[i] else 0.5,
+                   hatch=None if is_actual[i] else "////", edgecolor="white", linewidth=0, zorder=3)
+    lim = max([abs(v) for v in dep_vals] + [6]) * 1.25
+    dep_ax.set_ylim(-lim, lim)
+    dep_ax.axhline(0, color="#9a9a9a", lw=0.9, zorder=2)
+    dep_ax.set_ylabel("Mean temp vs\nnormal (°F)", fontsize=9, color=INK_2)
+    dep_ax.text(0.003, 0.96, "warmer ▲", transform=dep_ax.transAxes, fontsize=7.8, color=WARM, va="top")
+    dep_ax.text(0.003, 0.04, "colder ▼", transform=dep_ax.transAxes, fontsize=7.8, color=COLD, va="bottom")
+    for i in (max(x, key=lambda i: dep_vals[i]), min(x, key=lambda i: dep_vals[i])):
+        v = dep_vals[i]
+        if abs(v) >= 3:
+            dep_ax.text(i, v + (lim * 0.05 if v > 0 else -lim * 0.05), f"{v:+.0f}°", ha="center",
+                        va="bottom" if v > 0 else "top", fontsize=8.2, color=INK, zorder=5)
+    plt.setp(dep_ax.get_xticklabels(), visible=False)
+
+    # Panel 3: daily temperature range + reference lines
+    nan = float("nan")
+    if has_lows:
+        for i in x:
+            if lows[i] is not None and highs[i] is not None:
+                t_ax.vlines(i, lows[i], highs[i], color=ACTUAL if is_actual[i] else RANGE, lw=5.5,
+                            zorder=3, capstyle="round")
+        t_ax.plot([], [], color=RANGE, lw=5.5, label="Daily low–high")
+    else:
+        t_ax.plot(x, [v if v is not None else nan for v in highs], color=ACTUAL, lw=1.8, label="Daily high", zorder=3)
+    t_ax.plot(x, [v if v is not None else nan for v in mean], color=INK, lw=0, marker="o", markersize=3.6,
+              label="Daily mean", zorder=4)
+    t_ax.plot(x, [v if v is not None else nan for v in mean_normal], color=NORMAL, lw=1.4, ls=(0, (4, 2)),
+              label="Normal mean", zorder=2)
+    temps = [v for v in highs + lows + mean + mean_normal if v is not None]
+    lo, hi = min(temps), max(temps)
+    refs = [(100, "100°F", SERIOUS), (105, "105°F", CRITICAL)] if is_heat else [(32, "32°F freeze", SERIOUS), (20, "20°F hard freeze", CRITICAL)]
+    shown = []
+    for value, text, color in refs:
+        near = (hi >= value - 8) if is_heat else (lo <= value + 8)
+        if near:
+            t_ax.axhline(value, color=color, lw=1.2, ls=(0, (2, 2)), zorder=2)
+            t_ax.text(n - 0.45, value, f" {text}", fontsize=7.8, color=color, va="bottom", ha="right")
+            shown.append(value)
+    if shown:
+        lo, hi = min([lo] + shown), max([hi] + shown)
+    pad = (hi - lo) * 0.12 + 2
+    t_ax.set_ylim(lo - pad, hi + pad)
+    t_ax.set_ylabel("Temperature (°F)", fontsize=9, color=INK_2)
+    if not shown:
+        if is_heat:
+            note = f"No 100°F days in the window (peak {max(v for v in highs if v is not None):.0f}°F)"
+        else:
+            base = lows if has_lows else mean
+            note = f"No freeze risk in the window (lowest {min(v for v in base if v is not None):.0f}°F)"
+        t_ax.text(0.995, 0.05, note, transform=t_ax.transAxes, fontsize=7.8, color=INK_2, ha="right", va="bottom")
+    t_ax.legend(loc="lower left", ncol=3, frameon=False, fontsize=8.0, handlelength=1.6,
+                bbox_to_anchor=(0, 1.01), borderaxespad=0)
+    t_ax.set_xticks(x)
+    t_ax.set_xticklabels([f"{d:%a}\n{d:%m/%d}" for d in dates], fontsize=7.6)
+
+    fig.text(
+        0.085, 0.03,
+        "Houston · Dallas · Austin · San Antonio simple average · Normal = 1991–2020 · Source: Open-Meteo · "
+        "Shaded = weekend",
+        fontsize=7.6, color=INK_2,
+    )
+
+    buffer = BytesIO()
+    fig.savefig(buffer, format="png", facecolor="white")
+    plt.close(fig)
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
 @app.get("/")
 def health_check():
     return {
@@ -406,3 +672,21 @@ async def create_cdd_chart(request: Request):
 @app.post("/create-hdd-chart")
 async def create_hdd_chart(request: Request):
     return await chart_response(request, "hdd")
+
+
+@app.post("/create-weather-chart")
+async def create_weather_chart(request: Request, metric: str = "auto"):
+    """Seasonal chart: metric=auto (HDD in heating season, CDD in cooling season), hdd or cdd."""
+    try:
+        payload = await request.json()
+        rows = normalize_rows(payload)
+        chart_png = build_weather_png(rows, metric.lower())
+    except Exception as exc:
+        return JSONResponse(status_code=400, content={"status": "failed", "message": str(exc)})
+
+    filename = f"texas_weather_chart_{datetime.now(CT).strftime('%Y%m%d')}.png"
+    return Response(
+        content=chart_png,
+        media_type="image/png",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
