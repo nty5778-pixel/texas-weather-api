@@ -733,3 +733,105 @@ def energy_power_png(month: str = "current"):
     except Exception as exc:
         return JSONResponse(status_code=500, content={"error": f"{type(exc).__name__}: {exc}"})
     return _png(png, f"power-{now_ct:%Y-%m-%d}.png")
+
+
+# ---------------------------------------------------------------------------
+# Email body summaries (numbers match the chart KPI strips)
+def _arrow(diff: float, eps: float) -> str:
+    return "▲" if diff > eps else ("▼" if diff < -eps else "■")
+
+
+def weather_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    selected = selected_average_rows(rows)
+    if not selected:
+        raise ValueError("No Texas average rows found.")
+    dates = [datetime.strptime(row_date(r)[:10], "%Y-%m-%d") for r in selected]
+    is_actual = [str(r.get("data_type", "")).lower() == "actual" for r in selected]
+    fc = [i for i, a in enumerate(is_actual) if not a]
+    next7 = fc[:7]
+    tiles: dict[str, dict[str, str]] = {}
+    facts: dict[str, Any] = {}
+    for metric in ("hdd", "cdd"):
+        spec = METRICS[metric]
+        a = sum(spec["get"](selected[i]) or 0 for i in next7)
+        b = sum(spec["get_normal"](selected[i]) or 0 for i in next7)
+        d = a - b
+        pct = f" ({d / b * 100:+.0f}%)" if b >= 5 else ""
+        facts[f"{metric}_next7"], facts[f"{metric}_next7_normal"] = a, b
+        tiles[metric] = {"label": f"Next 7 days {spec['label']}", "value": f"{a:.0f}",
+                         "sub": f"{_arrow(d, 0.5)} {d:+.0f}{pct} vs normal {b:.0f}"}
+    lows = [get_low(r) for r in selected]
+    highs = [to_float(r.get("temp_max_f")) for r in selected]
+    means = [to_float(r.get("temp_mean_f")) for r in selected]
+    normals = [to_float(r.get("normal_temp_mean_f")) for r in selected]
+    low_src = lows if any(lows[i] is not None for i in fc) else means
+    cold = min(((low_src[i], i) for i in fc if low_src[i] is not None), default=None)
+    hot = max(((highs[i], i) for i in fc if highs[i] is not None), default=None)
+    if cold:
+        tiles["coldest"] = {"label": "Coldest day ahead", "value": f"{cold[0]:.0f}°F",
+                            "sub": f"{dates[cold[1]]:%a %m/%d} " + ("low" if low_src is lows else "mean")}
+        facts["coldest"] = cold[0]
+    if hot:
+        tiles["hottest"] = {"label": "Hottest day ahead", "value": f"{hot[0]:.0f}°F",
+                            "sub": f"{dates[hot[1]]:%a %m/%d} high"}
+        facts["hottest"] = hot[0]
+    deps = [means[i] - normals[i] for i in next7 if means[i] is not None and normals[i] is not None]
+    if deps:
+        dep = sum(deps) / len(deps)
+        facts["next7_departure"] = dep
+        if abs(dep) < 2:
+            headline = "Next 7 days near normal"
+        else:
+            headline = f"Next 7 days {abs(dep):.0f}°F {'warmer' if dep > 0 else 'colder'} than normal"
+        if cold and cold[0] <= 32:
+            headline += f" · freeze risk {dates[cold[1]]:%a %m/%d} ({cold[0]:.0f}°F)"
+        elif hot and hot[0] >= 100:
+            headline += f" · {hot[0]:.0f}°F {dates[hot[1]]:%a %m/%d}"
+    else:
+        headline = "Texas weather update"
+    window = f"{dates[fc[0]]:%m/%d}–{dates[fc[-1]]:%m/%d}" if fc else ""
+    return {"headline": headline, "forecast_window": window, "tiles": tiles, "facts": facts}
+
+
+@app.post("/weather-summary")
+async def weather_summary_endpoint(request: Request):
+    try:
+        return weather_summary(normalize_rows(await request.json()))
+    except Exception as exc:
+        return JSONResponse(status_code=400, content={"error": f"{type(exc).__name__}: {exc}"})
+
+
+def energy_headline(gas: dict, power: dict) -> str:
+    g, p = gas.get("facts", {}), power.get("facts", {})
+    parts = []
+    if "nymex_pct" in g:
+        pct = g["nymex_pct"]
+        parts.append("NYMEX flat" if abs(pct) < 0.5 else f"NYMEX {'up' if pct > 0 else 'down'} {abs(pct):.1f}%")
+    if "katy_vs_iferc" in g:
+        k = g["katy_vs_iferc"]
+        parts.append("Katy near IFERC" if abs(k) < 0.05 else f"Katy {abs(k):.2f} {'over' if k > 0 else 'under'} IFERC")
+    if "da" in p:
+        ch = p.get("da_change")
+        tail = "" if ch is None else f" ({_arrow(ch, 0.05)}{abs(ch):.2f})"
+        parts.append(f"DA {p.get('da_when', '')} ${p['da']:.2f}{tail}")
+    return " · ".join(parts) or "Gas and power update"
+
+
+@app.get("/energy/summary.json")
+def energy_summary(month: str = "current"):
+    import charts_v2
+    import energy_data
+
+    now_ct = datetime.now(CT)
+    try:
+        g_rows = energy_data.fetch_gas_rows()
+        years = {r.price_date.year for r in g_rows} | {now_ct.year}
+        holidays = set().union(*(energy_data.us_market_holidays(y) for y in years))
+        gas = charts_v2.render_gas_v2(g_rows, holidays, lambda m: energy_data.previous_month_lds_row(g_rows, m),
+                                      now_ct, _energy_month(month), summary_only=True)
+        power = charts_v2.render_power_v2(energy_data.fetch_power_rows(), now_ct, _energy_month(month),
+                                          summary_only=True)
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": f"{type(exc).__name__}: {exc}"})
+    return {"run_ct": f"{now_ct:%Y-%m-%d %H:%M}", "run_label": f"{now_ct:%a %m/%d · %H:%M} CT",
+            "headline": energy_headline(gas, power), "gas": gas, "power": power}

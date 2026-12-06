@@ -166,7 +166,8 @@ def render_gas_v2(
     lds_for_month: Callable[[str], object | None],   # app.previous_month_lds_row bound to rows
     now_ct: dt.datetime,
     month: str | None = None,
-) -> bytes:
+    summary_only: bool = False,
+):
     have = [r for r in rows if r.nymex_price is not None or r.katy_price is not None]
     if not have:
         raise ValueError("No gas rows with NYMEX or Katy prices")
@@ -203,18 +204,22 @@ def render_gas_v2(
     # ---- KPIs
     ny_pts = [(i, v) for i, v in enumerate(nymex) if v is not None]
     k_pts = [(i, v) for i, v in enumerate(katy) if v is not None]
-    tiles: list[tuple[str, str, str]] = []
+    tiles: list[tuple[str, str, str, str]] = []
+    facts: dict = {"asof": f"{end:%Y-%m-%d}"}
     if ny_pts:
         i_last, last = ny_pts[-1]
+        facts["nymex"] = last
         same = [(i, v) for i, v in ny_pts[:-1] if strip[i] == strip[i_last]]
         sub = f"{dates[i_last]:%m/%d} settle"
         if same:
             d = last - same[-1][1]
             sub = f"{arrow(d, 0.0005)} {d:+.3f} ({d / same[-1][1] * 100:+.1f}%) d/d · {dates[i_last]:%m/%d}"
-        tiles.append((f"NYMEX {contract_label(strip[i_last])}", f"${last:.3f}", sub))
+            facts["nymex_pct"] = d / same[-1][1] * 100
+        tiles.append(("nymex", f"NYMEX {contract_label(strip[i_last])}", f"${last:.3f}", sub))
         cur_settle = settle.get(month_start(end))
         if cur_settle is not None:
-            tiles.append((f"{MONTH_ABBR[end.month]} contract final settle", f"${cur_settle:.3f}",
+            facts["prompt_vs_settle"] = last - cur_settle
+            tiles.append(("settle", f"{MONTH_ABBR[end.month]} contract final settle", f"${cur_settle:.3f}",
                           f"{contract_label(strip[i_last])} prompt {last - cur_settle:+.3f} vs settle"))
     if k_pts:
         i_last, last = k_pts[-1]
@@ -222,13 +227,17 @@ def render_gas_v2(
         if len(k_pts) > 1:
             d = last - k_pts[-2][1]
             sub = f"{arrow(d, 0.0005)} {d:+.3f} vs {dates[k_pts[-2][0]]:%m/%d} · flow {dates[i_last]:%m/%d}"
-        tiles.append(("Katy daily", f"${last:.3f}", sub))
+        tiles.append(("katy", "Katy daily", f"${last:.3f}", sub))
         m = month_start(dates[i_last])
         mtd = [v for i, v in k_pts if month_start(dates[i]) == m]
         if iferc.get(m) is not None and mtd:
             avg = sum(mtd) / len(mtd)
-            tiles.append((f"Katy {MONTH_ABBR[m.month]} avg − HSC IFERC", f"{avg - iferc[m]:+.3f}",
+            facts["katy_vs_iferc"] = avg - iferc[m]
+            tiles.append(("katy_iferc", f"Katy {MONTH_ABBR[m.month]} avg − HSC IFERC", f"{avg - iferc[m]:+.3f}",
                           f"MTD avg {avg:.3f} vs index {iferc[m]:.3f}"))
+    if summary_only:
+        return {"tiles": {k: {"label": l, "value": v, "sub": s} for k, l, v, s in tiles}, "facts": facts}
+    tiles = [t[1:] for t in tiles]
 
     # ---- figure
     plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 10})
@@ -336,7 +345,7 @@ def render_gas_v2(
 
 
 # --------------------------------------------------------------------------- power
-def render_power_v2(rows: list, now_ct: dt.datetime, month: str | None = None) -> bytes:
+def render_power_v2(rows: list, now_ct: dt.datetime, month: str | None = None, summary_only: bool = False):
     """rows: app.PowerHourlyRow list (hourly, LZ_HOUSTON prices; ERCOT system load)."""
     today = now_ct.date()
     grouped: dict[dt.date, list] = {}
@@ -375,11 +384,12 @@ def render_power_v2(rows: list, now_ct: dt.datetime, month: str | None = None) -
     rt = [avg(d, "rtm") if complete(d, "rtm") else None for d in dates]
     load = [peak(d, "demand") if complete(d, "demand") else None for d in dates]
     net = [peak(d, "net_load") if complete(d, "net_load") else None for d in dates]
-    spread = [r - a if r is not None and a is not None else None for r, a in zip(rt, da)]
+    spread = [a - r if r is not None and a is not None else None for r, a in zip(rt, da)]  # DA − RT
     is_future = [d > today for d in dates]
 
     # ---- KPIs
-    tiles: list[tuple[str, str, str]] = []
+    tiles: list[tuple[str, str, str, str]] = []
+    facts: dict = {}
     da_pts = [(i, v) for i, v in enumerate(da) if v is not None]
     rt_pts = [(i, v) for i, v in enumerate(rt) if v is not None]
     ld_pts = [(i, v) for i, v in enumerate(load) if v is not None]
@@ -390,20 +400,27 @@ def render_power_v2(rows: list, now_ct: dt.datetime, month: str | None = None) -
         if len(da_pts) > 1:
             d = v - da_pts[-2][1]
             sub = f"{arrow(d, 0.05)} {d:+.2f} d/d · {dates[i]:%a %m/%d}"
-        tiles.append((f"DA avg ({when})", f"${v:.2f}", sub))
+            facts["da_change"] = d
+        facts["da"], facts["da_when"] = v, when
+        tiles.append(("da", f"DA avg ({when})", f"${v:.2f}", sub))
     if rt_pts:
         i, v = rt_pts[-1]
         sub = f"{dates[i]:%a %m/%d} · last full day"
-        tiles.append(("RT avg", f"${v:.2f}", sub))
+        tiles.append(("rt", "RT avg", f"${v:.2f}", sub))
         if da[i] is not None:
-            s = v - da[i]
-            tiles.append(("RT − DA", f"{s:+.2f}", f"{dates[i]:%m/%d} · DA {da[i]:.2f}"))
+            s = da[i] - v
+            facts["da_minus_rt"] = s
+            tiles.append(("da_rt", "DA − RT", f"{s:+.2f}", f"{dates[i]:%m/%d} · DA {da[i]:.2f} vs RT {v:.2f}"))
     if ld_pts:
         i, v = ld_pts[-1]
         m = month_start(dates[i])
         month_vals = [(j, w) for j, w in ld_pts if month_start(dates[j]) == m]
         j_hi, w_hi = max(month_vals, key=lambda p: p[1])
-        tiles.append(("Peak load", f"{v:.1f} GW", f"{dates[i]:%m/%d} · {MONTH_ABBR[m.month]} high {w_hi:.1f} ({dates[j_hi]:%m/%d})"))
+        facts["peak"] = v
+        tiles.append(("peak", "Peak load", f"{v:.1f} GW", f"{dates[i]:%m/%d} · {MONTH_ABBR[m.month]} high {w_hi:.1f} ({dates[j_hi]:%m/%d})"))
+    if summary_only:
+        return {"tiles": {k: {"label": l, "value": v, "sub": s} for k, l, v, s in tiles}, "facts": facts}
+    tiles = [t[1:] for t in tiles]
 
     # ---- figure
     plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 10})
@@ -415,7 +432,7 @@ def render_power_v2(rows: list, now_ct: dt.datetime, month: str | None = None) -
     s_ax = fig.add_subplot(grid[3], sharex=p_ax)
     l_ax = fig.add_subplot(grid[5], sharex=p_ax)
     header(fig, "ERCOT Power — LZ_HOUSTON",
-           f"Daily average DA vs RT · RT−DA spread · daily peak load · {dates[0]:%m/%d}–{dates[-1]:%m/%d/%Y}", now_ct)
+           f"Daily average DA vs RT · DA−RT spread · daily peak load · {dates[0]:%m/%d}–{dates[-1]:%m/%d/%Y}", now_ct)
     kpi_strip(kpi_ax, tiles)
 
     def weekend(d: dt.date) -> bool:
@@ -463,7 +480,7 @@ def render_power_v2(rows: list, now_ct: dt.datetime, month: str | None = None) -
     plt.setp(p_ax.get_xticklabels(), visible=False)
     month_labels(p_ax, dates)
 
-    # Panel 2: RT − DA (diverging)
+    # Panel 2: DA − RT (diverging)
     sp = [v if v is not None else 0 for v in spread]
     lim = max([abs(v) for v in sp] + [3]) * 1.3
     s_cap = max(sorted(abs(v) for v in sp)[int(len(sp) * 0.9)] * 2.2, 5) if sp else 5
@@ -472,7 +489,7 @@ def render_power_v2(rows: list, now_ct: dt.datetime, month: str | None = None) -
              color=[UP if v > 0 else DOWN for v in sp], zorder=3, linewidth=0)
     s_ax.set_ylim(-lim, lim)
     s_ax.axhline(0, color=MUTED, lw=0.9, zorder=2)
-    s_ax.set_ylabel("RT − DA $/MWh\n(+ = RT above)", fontsize=8.6, color=INK_2)
+    s_ax.set_ylabel("DA − RT $/MWh\n(+ = DA above)", fontsize=8.6, color=INK_2)
     real = [(i, v) for i, v in enumerate(spread) if v is not None]
     if real:
         for i, v in {real[-1], max(real, key=lambda p: abs(p[1]))}:
