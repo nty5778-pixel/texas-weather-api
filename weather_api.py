@@ -691,3 +691,45 @@ async def create_weather_chart(request: Request, metric: str = "auto"):
         media_type="image/png",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# Gas & ERCOT power email charts (v2). Data: Price Tracker Google Sheet.
+# Moved here from energy-price-charts because this service auto-deploys on push.
+def _energy_month(month: str | None) -> str | None:
+    return None if not month or month.lower() == "current" else month[:7]
+
+
+def _png(content: bytes, name: str) -> Response:
+    return Response(content=content, media_type="image/png",
+                    headers={"Content-Disposition": f'inline; filename="{name}"'})
+
+
+@app.get("/energy/gas.png")
+def energy_gas_png(month: str = "current"):
+    import charts_v2
+    import energy_data
+
+    now_ct = datetime.now(CT)
+    try:
+        rows = energy_data.fetch_gas_rows()
+        years = {r.price_date.year for r in rows} | {now_ct.year}
+        holidays = set().union(*(energy_data.us_market_holidays(y) for y in years))
+        png = charts_v2.render_gas_v2(rows, holidays, lambda m: energy_data.previous_month_lds_row(rows, m),
+                                      now_ct, _energy_month(month))
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": f"{type(exc).__name__}: {exc}"})
+    return _png(png, f"gas-{now_ct:%Y-%m-%d}.png")
+
+
+@app.get("/energy/power.png")
+def energy_power_png(month: str = "current"):
+    import charts_v2
+    import energy_data
+
+    now_ct = datetime.now(CT)
+    try:
+        png = charts_v2.render_power_v2(energy_data.fetch_power_rows(), now_ct, _energy_month(month))
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"error": f"{type(exc).__name__}: {exc}"})
+    return _png(png, f"power-{now_ct:%Y-%m-%d}.png")
