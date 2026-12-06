@@ -478,7 +478,8 @@ def build_weather_png(rows: list[dict[str, Any]], metric: str = "auto") -> bytes
     t_ax = fig.add_subplot(grid[5], sharex=dd_ax)
 
     now_ct = datetime.now(CT)
-    season = "Cooling season" if is_heat else "Heating season"
+    # metric may be forced by month rule (Apr/Oct send both), so describe the metric, not the season
+    season = "Cooling degree days" if is_heat else "Heating degree days"
     fig.text(0.085, 0.958, f"Texas Weather — {name} vs Normal", fontsize=15, fontweight="bold", color=INK)
     fig.text(
         0.085, 0.932,
@@ -552,7 +553,7 @@ def build_weather_png(rows: list[dict[str, Any]], metric: str = "auto") -> bytes
                        fontsize=8.6, color=INK, fontweight="bold", zorder=5)
     # zero-degree-day days: small gray mark so they don't read as missing data
     for i in x:
-        if dd[i] is not None and dd_vals[i] < 0.5:
+        if dd[i] is not None and dd_vals[i] < 0.05:
             dd_ax.text(i, top * 0.015, "0", ha="center", va="bottom", fontsize=7.4, color="#9a9a9a", zorder=5)
     if 0 < first_fc < n:
         dd_ax.text(first_fc - 0.35, top * 1.17, "Forecast →", fontsize=8.4, color=INK_2, va="top")
