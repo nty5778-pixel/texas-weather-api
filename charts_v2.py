@@ -408,6 +408,11 @@ def render_power_v2(rows: list, now_ct: dt.datetime, month: str | None = None, s
         facts["da"], facts["da_when"] = v, when
         if len(da_pts) > 1:
             facts["da_change"] = v - da_pts[-2][1]
+    # today's averages for the email subject (RT is partial until the day ends)
+    facts["da_today"] = avg(today, "dam")
+    rt_today = [r.rtm for r in grouped.get(today, []) if r.rtm is not None]
+    facts["rt_today"] = sum(rt_today) / len(rt_today) if rt_today else None
+    facts["rt_today_hours"] = len(rt_today)
     mon = MONTH_ABBR[focus.month]
     mtd = [i for i, d in enumerate(dates) if month_start(d) == focus and d <= today]
 
