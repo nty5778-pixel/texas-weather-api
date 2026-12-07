@@ -191,50 +191,59 @@ def render_gas_v2(
     # monthly references: contract final settle (prior-month LDS) and IFERC HSC
     months = sorted({month_start(d) for d in dates})
     settle: dict[dt.date, float | None] = {}
+    settle_date: dict[dt.date, dt.date | None] = {}
     iferc: dict[dt.date, float | None] = {}
     for m in months:
         lds = lds_for_month(f"{m.year:04d}-{m.month:02d}")
         settle[m] = getattr(lds, "nymex_price", None) if lds else None
+        settle_date[m] = getattr(lds, "price_date", None) if lds else None
         vals = [h for d, h in zip(dates, hsc) if month_start(d) == m and h is not None]
         iferc[m] = vals[-1] if vals else None
     settle_line = [settle[month_start(d)] for d in dates]
     iferc_line = [iferc[month_start(d)] for d in dates]
     spread = [k - f if k is not None and f is not None else None for k, f in zip(katy, iferc_line)]
 
-    # ---- KPIs
+    # ---- KPIs: NYMEX prompt, LDS (current delivery month), IFERC HSC, Katy MTD avg
+    today = now_ct.date()
     ny_pts = [(i, v) for i, v in enumerate(nymex) if v is not None]
     k_pts = [(i, v) for i, v in enumerate(katy) if v is not None]
     tiles: list[tuple[str, str, str, str]] = []
     facts: dict = {"asof": f"{end:%Y-%m-%d}"}
+    cur_m = month_start(end)
+    mon = MONTH_ABBR[cur_m.month]
+    last = None
     if ny_pts:
         i_last, last = ny_pts[-1]
         facts["nymex"] = last
         same = [(i, v) for i, v in ny_pts[:-1] if strip[i] == strip[i_last]]
-        sub = f"{dates[i_last]:%m/%d} settle"
+        sub = contract_label(strip[i_last])
         if same:
             d = last - same[-1][1]
-            sub = f"{arrow(d, 0.0005)} {d:+.3f} ({d / same[-1][1] * 100:+.1f}%) d/d · {dates[i_last]:%m/%d}"
             facts["nymex_pct"] = d / same[-1][1] * 100
-        tiles.append(("nymex", f"NYMEX {contract_label(strip[i_last])}", f"${last:.3f}", sub))
-        cur_settle = settle.get(month_start(end))
-        if cur_settle is not None:
-            facts["prompt_vs_settle"] = last - cur_settle
-            tiles.append(("settle", f"{MONTH_ABBR[end.month]} contract final settle", f"${cur_settle:.3f}",
-                          f"{contract_label(strip[i_last])} prompt {last - cur_settle:+.3f} vs settle"))
+            sub += f" · {arrow(d, 0.0005)} {d:+.3f} ({facts['nymex_pct']:+.1f}%) d/d"
+        when = "today" if dates[i_last] == today else f"{dates[i_last]:%m/%d}"
+        tiles.append(("nymex", f"NYMEX prompt ({when})", f"${last:.3f}", sub))
+    if settle.get(cur_m) is not None:
+        s_date = settle_date.get(cur_m)
+        sub = f"settled {s_date:%m/%d}" if s_date else "final settle"
+        if last is not None:
+            sub += f" · prompt {last - settle[cur_m]:+.3f}"
+        tiles.append(("lds", f"LDS ({mon} contract)", f"${settle[cur_m]:.3f}", sub))
+    if iferc.get(cur_m) is not None:
+        prev_m = prev_month_start(cur_m)
+        prev = iferc.get(prev_m)
+        sub = f"{MONTH_ABBR[prev_m.month]} {prev:.3f} · {iferc[cur_m] - prev:+.3f} m/m" if prev is not None else "monthly index"
+        tiles.append(("iferc", f"IFERC HSC ({mon})", f"${iferc[cur_m]:.3f}", sub))
     if k_pts:
-        i_last, last = k_pts[-1]
-        sub = f"flow {dates[i_last]:%m/%d}"
-        if len(k_pts) > 1:
-            d = last - k_pts[-2][1]
-            sub = f"{arrow(d, 0.0005)} {d:+.3f} vs {dates[k_pts[-2][0]]:%m/%d} · flow {dates[i_last]:%m/%d}"
-        tiles.append(("katy", "Katy daily", f"${last:.3f}", sub))
-        m = month_start(dates[i_last])
-        mtd = [v for i, v in k_pts if month_start(dates[i]) == m]
-        if iferc.get(m) is not None and mtd:
-            avg = sum(mtd) / len(mtd)
-            facts["katy_vs_iferc"] = avg - iferc[m]
-            tiles.append(("katy_iferc", f"Katy {MONTH_ABBR[m.month]} avg − HSC IFERC", f"{avg - iferc[m]:+.3f}",
-                          f"MTD avg {avg:.3f} vs index {iferc[m]:.3f}"))
+        facts["katy"] = k_pts[-1][1]
+        mtd = [(i, v) for i, v in k_pts if month_start(dates[i]) == cur_m]
+        if mtd:
+            avg = sum(v for _, v in mtd) / len(mtd)
+            sub = f"{len(mtd)} days"
+            if iferc.get(cur_m) is not None:
+                facts["katy_vs_iferc"] = avg - iferc[cur_m]
+                sub += f" · {avg - iferc[cur_m]:+.3f} vs IFERC"
+            tiles.append(("katy_mtd", f"Katy MTD avg ({mon})", f"${avg:.3f}", sub))
     if summary_only:
         return {"tiles": {k: {"label": l, "value": v, "sub": s} for k, l, v, s in tiles}, "facts": facts}
     tiles = [t[1:] for t in tiles]
@@ -339,7 +348,7 @@ def render_gas_v2(
 
     fig.text(0.085, 0.025,
              "NYMEX = Henry Hub front-month daily settle (business days) · Contract final settle = 3rd-last business day "
-             "of the prior month · Shaded = weekend / no NYMEX settle",
+             "of the prior month · Shaded = weekend / no settle",
              fontsize=7.4, color=INK_2)
     return finish(fig)
 
@@ -387,37 +396,48 @@ def render_power_v2(rows: list, now_ct: dt.datetime, month: str | None = None, s
     spread = [a - r if r is not None and a is not None else None for r, a in zip(rt, da)]  # DA − RT
     is_future = [d > today for d in dates]
 
-    # ---- KPIs
+    # ---- KPIs: month-to-date averages (DA, RT full days, DA − RT matched days, daily peak load)
     tiles: list[tuple[str, str, str, str]] = []
     facts: dict = {}
     da_pts = [(i, v) for i, v in enumerate(da) if v is not None]
     rt_pts = [(i, v) for i, v in enumerate(rt) if v is not None]
     ld_pts = [(i, v) for i, v in enumerate(load) if v is not None]
-    if da_pts:
+    if da_pts:  # latest DA (incl. tomorrow) for the email subject
         i, v = da_pts[-1]
         when = "tomorrow" if dates[i] == today + dt.timedelta(days=1) else ("today" if dates[i] == today else f"{dates[i]:%m/%d}")
-        sub = f"{dates[i]:%a %m/%d}"
-        if len(da_pts) > 1:
-            d = v - da_pts[-2][1]
-            sub = f"{arrow(d, 0.05)} {d:+.2f} d/d · {dates[i]:%a %m/%d}"
-            facts["da_change"] = d
         facts["da"], facts["da_when"] = v, when
-        tiles.append(("da", f"DA avg ({when})", f"${v:.2f}", sub))
-    if rt_pts:
-        i, v = rt_pts[-1]
-        sub = f"{dates[i]:%a %m/%d} · last full day"
-        tiles.append(("rt", "RT avg", f"${v:.2f}", sub))
-        if da[i] is not None:
-            s = da[i] - v
-            facts["da_minus_rt"] = s
-            tiles.append(("da_rt", "DA − RT", f"{s:+.2f}", f"{dates[i]:%m/%d} · DA {da[i]:.2f} vs RT {v:.2f}"))
-    if ld_pts:
-        i, v = ld_pts[-1]
-        m = month_start(dates[i])
-        month_vals = [(j, w) for j, w in ld_pts if month_start(dates[j]) == m]
-        j_hi, w_hi = max(month_vals, key=lambda p: p[1])
-        facts["peak"] = v
-        tiles.append(("peak", "Peak load", f"{v:.1f} GW", f"{dates[i]:%m/%d} · {MONTH_ABBR[m.month]} high {w_hi:.1f} ({dates[j_hi]:%m/%d})"))
+        if len(da_pts) > 1:
+            facts["da_change"] = v - da_pts[-2][1]
+    mon = MONTH_ABBR[focus.month]
+    mtd = [i for i, d in enumerate(dates) if month_start(d) == focus and d <= today]
+
+    def mavg(values):
+        pts = [(i, values[i]) for i in mtd if values[i] is not None]
+        return (sum(v for _, v in pts) / len(pts), pts) if pts else (None, [])
+
+    da_avg, da_m = mavg(da)
+    rt_avg, rt_m = mavg(rt)
+    sp_avg, sp_m = mavg(spread)
+    ld_avg, ld_m = mavg(load)
+    facts.update({"da_mtd": da_avg, "rt_mtd": rt_avg, "da_rt_mtd": sp_avg, "peak_mtd": ld_avg})
+    if da_avg is not None:
+        tail = f" · tmrw {facts['da']:.2f}" if facts.get("da_when") == "tomorrow" else ""
+        tiles.append(("da_mtd", f"DA MTD avg ({mon})", f"${da_avg:.2f}", f"{len(da_m)} days thru {dates[da_m[-1][0]]:%m/%d}{tail}"))
+    else:
+        tiles.append(("da_mtd", f"DA MTD avg ({mon})", "—", "no data yet"))
+    if rt_avg is not None:
+        tiles.append(("rt_mtd", f"RT MTD avg ({mon})", f"${rt_avg:.2f}", f"{len(rt_m)} full days thru {dates[rt_m[-1][0]]:%m/%d}"))
+    else:
+        tiles.append(("rt_mtd", f"RT MTD avg ({mon})", "—", "no full day yet"))
+    if sp_avg is not None:
+        tiles.append(("da_rt_mtd", f"DA − RT MTD avg ({mon})", f"{sp_avg:+.2f}", f"{len(sp_m)} days · + = DA above RT"))
+    else:
+        tiles.append(("da_rt_mtd", f"DA − RT MTD avg ({mon})", "—", "no full day yet"))
+    if ld_avg is not None:
+        j_hi, w_hi = max(ld_m, key=lambda p: p[1])
+        tiles.append(("peak_mtd", f"Peak load MTD avg ({mon})", f"{ld_avg:.1f} GW", f"high {w_hi:.1f} GW ({dates[j_hi]:%m/%d})"))
+    else:
+        tiles.append(("peak_mtd", f"Peak load MTD avg ({mon})", "—", "no full day yet"))
     if summary_only:
         return {"tiles": {k: {"label": l, "value": v, "sub": s} for k, l, v, s in tiles}, "facts": facts}
     tiles = [t[1:] for t in tiles]
